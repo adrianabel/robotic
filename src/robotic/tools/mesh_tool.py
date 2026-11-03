@@ -251,10 +251,11 @@ class MeshTool():
     def getDecompositionRadii(self):
         return self.decomp_radii if hasattr(self, 'decomp_radii') else np.zeros(len(self.decomp_parts))
 
-    def sweepDecomposition(self, min_radius=.005):
+    def sweepDecomposition(self, min_radius=.002):
         """give each convex part a radius r and shrink it to a core, so that core + r (rai's ssCvx shape) covers the mesh
         surface the part stands for, sticking out as little as possible. Replaces the parts by their cores and sets
-        decomp_radii (export_h5 writes decomp/radii). min_radius is in mesh units (.005 = 5mm for a mesh in m).
+        decomp_radii (export_h5 writes decomp/radii). min_radius is in mesh units (.002 = 2mm for a mesh in m, as
+        makeMeshesSSCvx(radius=.002) in sgrl).
         Per part, with `inward` = how far the part falls short of the surface (decompositionDeviation) and `rho` = its
         inscribed radius:
           r = max(min(min_radius, rho), inward) -- at least min_radius for smooth gradients and robust collision queries
