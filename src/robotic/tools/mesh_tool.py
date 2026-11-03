@@ -231,10 +231,10 @@ class MeshTool():
         self.decomp_faces = np.concatenate([np.asarray(T) + s for (_, T), s in zip(parts, starts)])
         self.decomp_parts = starts[:-1]
         self.decomp_colors = [0,255,255]  # fixed blue for now
+        self.decomp_cores, self.decomp_radii = None, None  # set by sweepDecomposition
 
     def getDecompositionParts(self):
-        """the decomposition as a list of (vertices, faces) per part, faces indexing the part's own vertices
-        (after sweepDecomposition: the cores, see decomp_radii)"""
+        """the decomposition as a list of (vertices, faces) per part, faces indexing the part's own vertices"""
         ends = list(self.decomp_parts[1:]) + [len(self.decomp_vertices)]
         parts = []
         for s, e in zip(self.decomp_parts, ends):
@@ -242,20 +242,22 @@ class MeshTool():
             parts.append((self.decomp_vertices[s:e], faces - s))
         return parts
 
+    def getDecompositionCores(self):
+        """per part (core vertices, radius): after sweepDecomposition the swept parts, else the parts with radius 0"""
+        if getattr(self, 'decomp_cores', None) is None:
+            return [(V, 0.) for V, _ in self.getDecompositionParts()]
+        return list(zip(self.decomp_cores, self.decomp_radii))
+
     def decompositionDeviation(self, n_surface=6000, n_part=400):
         """per part, how far the (swept) part falls short of / sticks out of the mesh surface, see decomposition_deviation"""
-        return decomposition_deviation(self.tmesh, [swept_points(V, r) for (V, _), r in
-                                                    zip(self.getDecompositionParts(), self.getDecompositionRadii())],
+        return decomposition_deviation(self.tmesh, [swept_points(V, r) for V, r in self.getDecompositionCores()],
                                        n_surface, n_part)
-
-    def getDecompositionRadii(self):
-        return self.decomp_radii if hasattr(self, 'decomp_radii') else np.zeros(len(self.decomp_parts))
 
     def sweepDecomposition(self, min_radius=.002):
         """give each convex part a radius r and shrink it to a core, so that core + r (rai's ssCvx shape) covers the mesh
-        surface the part stands for, sticking out as little as possible. Replaces the parts by their cores and sets
-        decomp_radii (export_h5 writes decomp/radii). min_radius is in mesh units (.002 = 2mm for a mesh in m, as
-        makeMeshesSSCvx(radius=.002) in sgrl).
+        surface the part stands for, sticking out as little as possible. Sets decomp_cores and decomp_radii, which
+        export_decomp_yml (and export_decomp_stl) write; the parts themselves, and so export_h5, stay unchanged.
+        min_radius is in mesh units (.002 = 2mm for a mesh in m, as makeMeshesSSCvx(radius=.002) in sgrl).
         Per part, with `inward` = how far the part falls short of the surface (decompositionDeviation) and `rho` = its
         inscribed radius:
           r = max(min(min_radius, rho), inward) -- at least min_radius for smooth gradients and robust collision queries
@@ -266,22 +268,43 @@ class MeshTool():
         Each core vertex lies at most s from its part vertex, so core + r contains the part grown by r - s >= inward:
         the surface stays covered. The core lies inside the part, so core + r sticks out at most r beyond the part;
         on flat faces r - s, at corners less (cube: .42 r)."""
-        parts = self.getDecompositionParts()
-        if np.any(self.getDecompositionRadii() > 0):
-            raise RuntimeError('decomposition is already swept')
-        inward, _ = decomposition_deviation(self.tmesh, [V for V, _ in parts])
-        cores, radii = [], []
-        for (V, _), d in zip(parts, inward):
+        parts = [V for V, _ in self.getDecompositionParts()]
+        inward, _ = decomposition_deviation(self.tmesh, parts)
+        self.decomp_cores, radii = [], []
+        for V, d in zip(parts, inward):
             rho = inscribed_radius(V)
             r = max(min(min_radius, rho), d)
-            cores.append(shrink_vertex_normals(V, min(r - d, rho)))
+            self.decomp_cores.append(shrink_vertex_normals(V, min(r - d, rho)))
             radii.append(r)
-        hulls = [trimesh.convex.convex_hull(V) for V in cores]
-        starts = np.cumsum([0] + [len(H.vertices) for H in hulls])
-        self.decomp_vertices = np.concatenate([H.vertices for H in hulls])
-        self.decomp_faces = np.concatenate([H.faces + s for H, s in zip(hulls, starts)])
-        self.decomp_parts = starts[:-1]
         self.decomp_radii = np.array(radii)
+
+    def export_decomp_yml(self, filename=None, name='obj', visual=None, scale=1., color=[.6, .6, .6]):
+        """write the swept decomposition (after sweepDecomposition) as a rai scene file: a frame `name` with the visual
+        mesh (no contact), and one child frame `name_<i>` per part with rai's ssCvx shape -- core inline, radius as size --
+        and contact. Load it with C.addFile; several instances: `Prefix: "a_"` + `Include: <file.yml>` in a scene, then
+        `Edit a_obj: { X: [...] }`. Needs no rai extension (unlike the H5 decomp/ group, which addH5Object loads with
+        radius 0).
+        visual: mesh file for the display, relative to the yml (default: the loaded file); scale: mesh units -> m
+        (.001 for a mesh in mm; the visual is then written scaled as <filebase>_visual.ply -- rai's `meshscale` scales
+        the mesh cached for the file, so two instances would scale it twice); returns the file name"""
+        if getattr(self, 'decomp_cores', None) is None:
+            raise RuntimeError('call sweepDecomposition() first: the yml holds core + radius per part')
+        if filename is None:
+            filename = self.filebase + '.yml'
+        if scale!=1.:
+            visual = self.filebase + '_visual.ply'
+            self.tmesh.copy().apply_scale(scale).export(visual)
+        elif visual is None:
+            visual = getattr(self, 'file', self.filebase + '.h5')
+        visual = os.path.relpath(visual, os.path.dirname(os.path.abspath(filename)))
+        with open(filename, 'w', encoding='utf-8') as fil:
+            fil.write(f'## {len(self.decomp_cores)} convex parts (core + radius) of {os.path.basename(visual)}, written by MeshTool.export_decomp_yml\n')
+            fil.write(f'{name}: {{ mesh: <{visual}>, color: {list(color)}, contact: 0 }}\n')
+            for i, (V, r) in enumerate(self.getDecompositionCores()):
+                core = np.round(scale*np.asarray(V), 7).ravel().tolist()
+                fil.write(f'{name}_{i} ({name}): {{ shape: ssCvx, size: [{scale*r:.7g}], core: {core}, contact: 1 }}\n')
+        print(f'  exported {len(self.decomp_cores)} parts to {filename}')
+        return filename
 
     def export_decomp_stl(self, filebase=None):
         """write each convex part as its own <filebase>_part<i>.stl, e.g. for MuJoCo, which needs one mesh file per geom;
@@ -289,9 +312,9 @@ class MeshTool():
         if filebase is None:
             filebase = self.filebase
         files = []
-        for i, ((V, T), r) in enumerate(zip(self.getDecompositionParts(), self.getDecompositionRadii())):
+        for i, ((V, T), (core, r)) in enumerate(zip(self.getDecompositionParts(), self.getDecompositionCores())):
             filename = f'{filebase}_part{i:03d}.stl'
-            part = trimesh.Trimesh(vertices=V, faces=T, process=False) if r<=0 else trimesh.convex.convex_hull(swept_points(V, r))
+            part = trimesh.Trimesh(vertices=V, faces=T, process=False) if r<=0 else trimesh.convex.convex_hull(swept_points(core, r))
             part.export(filename)
             files.append(filename)
         print(f'  exported {len(files)} parts to {filebase}_part*.stl')
@@ -360,8 +383,6 @@ class MeshTool():
                     fil.create_dataset('decomp/colors', data=self.decomp_colors, dtype='uint8')
                 assert self.decomp_parts.shape[ 0]<65535
                 fil.create_dataset('decomp/parts', data=self.decomp_parts, dtype='uint16')
-                if hasattr(self, 'decomp_radii'):
-                    fil.create_dataset('decomp/radii', data=self.decomp_radii, dtype='float32')
 
             if inertia:
                 fil.create_dataset('inertia/mass', data=[self.tmesh.mass], dtype='float32')
