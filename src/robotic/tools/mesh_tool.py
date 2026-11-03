@@ -481,8 +481,13 @@ def shrink_vertex_normals(V, s, stay_inside=True):
     (normalized sum of the unit normals of the adjacent hull triangles).
     stay_inside: each vertex moves at most half the way to the opposite side of the hull along its normal, so the core
     stays inside the hull (at the tip of a thin part, moving s would carry the vertex out through the other side).
-    Every vertex still moves at most s. stay_inside=False is exactly makeMeshesSSCvx."""
-    H = trimesh.convex.convex_hull(V)
+    Every vertex still moves at most s. stay_inside=False is exactly makeMeshesSSCvx.
+    The hull is rai's own (qhull via Frame.setConvexMesh): the vertex normals depend on how flat faces are split into
+    triangles, and trimesh's hull splits them differently (up to 3mm different cores at s = 5mm)."""
+    import robotic as ry
+    C = ry.Config()
+    f = C.addFrame('hull').setConvexMesh(np.asarray(V, dtype=float))
+    H = trimesh.Trimesh(f.getMeshPoints(), f.getMeshTriangles(), process=False)
     Vn = np.zeros_like(H.vertices)
     np.add.at(Vn, H.faces.ravel(), np.repeat(H.face_normals, 3, axis=0))
     Vn /= np.linalg.norm(Vn, axis=1, keepdims=True)
