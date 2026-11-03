@@ -233,7 +233,8 @@ class MeshTool():
         self.decomp_colors = [0,255,255]  # fixed blue for now
 
     def getDecompositionParts(self):
-        """the decomposition as a list of (vertices, faces) per part, faces indexing the part's own vertices"""
+        """the decomposition as a list of (vertices, faces) per part, faces indexing the part's own vertices
+        (after sweepDecomposition: the cores, see decomp_radii)"""
         ends = list(self.decomp_parts[1:]) + [len(self.decomp_vertices)]
         parts = []
         for s, e in zip(self.decomp_parts, ends):
@@ -241,15 +242,56 @@ class MeshTool():
             parts.append((self.decomp_vertices[s:e], faces - s))
         return parts
 
+    def decompositionDeviation(self, n_surface=6000, n_part=400):
+        """per part, how far the (swept) part falls short of / sticks out of the mesh surface, see decomposition_deviation"""
+        return decomposition_deviation(self.tmesh, [swept_points(V, r) for (V, _), r in
+                                                    zip(self.getDecompositionParts(), self.getDecompositionRadii())],
+                                       n_surface, n_part)
+
+    def getDecompositionRadii(self):
+        return self.decomp_radii if hasattr(self, 'decomp_radii') else np.zeros(len(self.decomp_parts))
+
+    def sweepDecomposition(self, min_radius=.005):
+        """give each convex part a radius r and shrink it to a core, so that core + r (rai's ssCvx shape) covers the mesh
+        surface the part stands for, sticking out as little as possible. Replaces the parts by their cores and sets
+        decomp_radii (export_h5 writes decomp/radii). min_radius is in mesh units (.005 = 5mm for a mesh in m).
+        Per part, with `inward` = how far the part falls short of the surface (decompositionDeviation) and `rho` = its
+        inscribed radius:
+          r = max(min(min_radius, rho), inward) -- at least min_radius for smooth gradients and robust collision queries
+              (thin parts: at most half their thickness), and enough to reach the surface where the part falls short
+          s = min(r - inward, rho)              -- the shrink: as Configuration::makeMeshesSSCvx, each vertex of the
+              part's hull moves s along its vertex normal (normalized sum of the adjacent unit triangle normals),
+              but at most half the way to the opposite side, so the core stays inside the part (thin V-HACD parts)
+        Each core vertex lies at most s from its part vertex, so core + r contains the part grown by r - s >= inward:
+        the surface stays covered. The core lies inside the part, so core + r sticks out at most r beyond the part;
+        on flat faces r - s, at corners less (cube: .42 r)."""
+        parts = self.getDecompositionParts()
+        if np.any(self.getDecompositionRadii() > 0):
+            raise RuntimeError('decomposition is already swept')
+        inward, _ = decomposition_deviation(self.tmesh, [V for V, _ in parts])
+        cores, radii = [], []
+        for (V, _), d in zip(parts, inward):
+            rho = inscribed_radius(V)
+            r = max(min(min_radius, rho), d)
+            cores.append(shrink_vertex_normals(V, min(r - d, rho)))
+            radii.append(r)
+        hulls = [trimesh.convex.convex_hull(V) for V in cores]
+        starts = np.cumsum([0] + [len(H.vertices) for H in hulls])
+        self.decomp_vertices = np.concatenate([H.vertices for H in hulls])
+        self.decomp_faces = np.concatenate([H.faces + s for H, s in zip(hulls, starts)])
+        self.decomp_parts = starts[:-1]
+        self.decomp_radii = np.array(radii)
+
     def export_decomp_stl(self, filebase=None):
         """write each convex part as its own <filebase>_part<i>.stl, e.g. for MuJoCo, which needs one mesh file per geom;
-        returns the file names"""
+        after sweepDecomposition the swept part (core + radius, ball approximated by 162 directions); returns the file names"""
         if filebase is None:
             filebase = self.filebase
         files = []
-        for i, (V, T) in enumerate(self.getDecompositionParts()):
+        for i, ((V, T), r) in enumerate(zip(self.getDecompositionParts(), self.getDecompositionRadii())):
             filename = f'{filebase}_part{i:03d}.stl'
-            trimesh.Trimesh(vertices=V, faces=T, process=False).export(filename)
+            part = trimesh.Trimesh(vertices=V, faces=T, process=False) if r<=0 else trimesh.convex.convex_hull(swept_points(V, r))
+            part.export(filename)
             files.append(filename)
         print(f'  exported {len(files)} parts to {filebase}_part*.stl')
         return files
@@ -317,6 +359,8 @@ class MeshTool():
                     fil.create_dataset('decomp/colors', data=self.decomp_colors, dtype='uint8')
                 assert self.decomp_parts.shape[ 0]<65535
                 fil.create_dataset('decomp/parts', data=self.decomp_parts, dtype='uint16')
+                if hasattr(self, 'decomp_radii'):
+                    fil.create_dataset('decomp/radii', data=self.decomp_radii, dtype='float32')
 
             if inertia:
                 fil.create_dataset('inertia/mass', data=[self.tmesh.mass], dtype='float32')
@@ -431,7 +475,64 @@ class MeshTool():
     #     self.export_mesh(tri_obj, self.file, ply_out, transformInertia, cvxDecomp)
         
     #     return True
-    
+
+def shrink_vertex_normals(V, s, stay_inside=True):
+    """the shrink of Configuration::makeMeshesSSCvx: vertices of the hull of V, each moved s against its vertex normal
+    (normalized sum of the unit normals of the adjacent hull triangles).
+    stay_inside: each vertex moves at most half the way to the opposite side of the hull along its normal, so the core
+    stays inside the hull (at the tip of a thin part, moving s would carry the vertex out through the other side).
+    Every vertex still moves at most s. stay_inside=False is exactly makeMeshesSSCvx."""
+    H = trimesh.convex.convex_hull(V)
+    Vn = np.zeros_like(H.vertices)
+    np.add.at(Vn, H.faces.ravel(), np.repeat(H.face_normals, 3, axis=0))
+    Vn /= np.linalg.norm(Vn, axis=1, keepdims=True)
+    s = np.full(len(Vn), float(s))
+    if stay_inside:
+        # moving x = v - t*n stays behind face f (n_f.x <= b_f) while t <= (b_f - n_f.v) / -(n_f.n), for faces with n_f.n < 0
+        N, b = H.face_normals, np.einsum('ij,ij->i', H.face_normals, H.triangles[:, 0])
+        approach = -(Vn @ N.T)
+        room = b[None, :] - H.vertices @ N.T
+        exit = np.where(approach > 1e-12, room/np.where(approach > 1e-12, approach, 1.), np.inf).min(axis=1)
+        s = np.minimum(s, .5*exit)
+    return H.vertices - s[:, None]*Vn
+
+def inscribed_radius(V):
+    """radius of the largest ball inside the hull of V (Chebyshev centre, a linear program)"""
+    from scipy.optimize import linprog
+    from scipy.spatial import ConvexHull
+    E = ConvexHull(V).equations  # n.x + d <= 0 inside, |n| = 1
+    res = linprog(np.r_[np.zeros(3), -1.], A_ub=np.c_[E[:, :3], np.ones(len(E))], b_ub=-E[:, 3],
+                  bounds=[(None, None)]*3 + [(0, None)])
+    return res.x[3]
+
+def swept_points(V, r, subdivisions=2):
+    """points whose hull is the hull of V swept by a ball of radius r (ball approximated by an icosphere's vertices)"""
+    if r<=0:
+        return np.asarray(V)
+    ball = trimesh.creation.icosphere(subdivisions=subdivisions, radius=r).vertices
+    return (np.asarray(V)[:, None, :] + ball[None, :, :]).reshape(-1, 3)
+
+def decomposition_deviation(mesh, parts, n_surface=6000, n_part=400):
+    """per part (given as points; the part is their hull), in mesh units: (inward, outward)
+    inward[i]: how far part i falls short of the mesh surface -- the largest distance from a sampled mesh surface point
+      to part i, over the surface points nearest to part i (0 where a part covers the surface). The nearest part is
+      found by the largest violated half-space, a lower bound, so inward is conservative (never too small).
+    outward[i]: how far part i sticks out -- the largest distance outside the mesh over part i's vertices and samples.
+    Both need a closed mesh for inside/outside (trimesh.proximity.signed_distance: >0 inside, <0 outside; needs rtree)."""
+    hulls = [trimesh.convex.convex_hull(V) for V in parts]
+    S, _ = trimesh.sample.sample_surface(mesh, n_surface, seed=0)
+    bound = np.stack([np.einsum('ijk,jk->ij', S[:, None, :] - h.triangles[None, :, 0, :], h.face_normals).max(axis=1)
+                      for h in hulls], axis=1)
+    nearest = bound.argmin(axis=1)
+    inward, outward = np.zeros(len(parts)), np.zeros(len(parts))
+    for i, h in enumerate(hulls):
+        sel = nearest == i
+        if sel.any():
+            inward[i] = np.maximum(-trimesh.proximity.signed_distance(h, S[sel]), 0.).max()
+        P = np.vstack([h.vertices, trimesh.sample.sample_surface(h, n_part, seed=0)[0]])
+        outward[i] = np.maximum(-trimesh.proximity.signed_distance(mesh, P), 0.).max()
+    return inward, outward
+
 def timeout(signum, frame):
     raise Exception("timeout handler")
 
