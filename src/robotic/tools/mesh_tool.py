@@ -195,24 +195,64 @@ class MeshTool():
         #                          trimesh.unitize(bary).reshape((-1, 3, 1))).sum(axis=1))
     
 
-    def createDecomposition(self):
+    def createDecomposition(self, method='coacd', threshold=0.05, max_parts=-1, max_part_vertices=64, seed=0, **params):
+        """convex decomposition of the mesh; sets decomp_vertices/faces/parts, which export_h5 writes to the decomp/ group
+        (parts = start index of each part in decomp_vertices, as rai's Mesh::cvxParts)
+        method: 'coacd' (CoACD) or 'vhacd' (V-HACD, via trimesh and vhacdx)
+        threshold: CoACD's concavity threshold -- smaller gives more and tighter parts
+        max_parts: maximal number of parts (-1: no limit)
+        max_part_vertices: maximal vertices per part (-1: no limit) -- rai scans all vertices of a part per distance query
+        params: further arguments for coacd.run_coacd or for V-HACD (e.g. resolution)"""
+        if self.tmesh is None or len(self.tmesh.faces)==0:
+            raise ValueError(f'cannot decompose a mesh without faces [{self.filebase}]')
+        if not self.tmesh.is_watertight:
+            print(f'  WARNING: mesh is not closed (watertight) -- decomposition will likely give hollow, thin parts;'
+                  f' close it first, e.g. with repair_trimesh() or repair_meshlab() [{self.filebase}]')
 
-        convex_hulls = self.tmesh.convex_decomposition()
-        
-        self.decomp_parts = [0]
-        self.decomp_vertices = np.asarray(convex_hulls[0].vertices)
-        self.decomp_faces = np.asarray(convex_hulls[0].faces)
-        vert_len = len(convex_hulls[0].vertices) 
-        for i, part in enumerate(convex_hulls[1:]):                
+        if method=='coacd':
+            import coacd
+            coacd.set_log_level('error')
+            parts = coacd.run_coacd(coacd.Mesh(self.tmesh.vertices, self.tmesh.faces),
+                                    threshold=threshold, max_convex_hull=max_parts,
+                                    decimate=max_part_vertices>0, max_ch_vertex=max(max_part_vertices, 4), # CoACD only caps vertices when decimating
+                                    seed=seed, **params)
+        elif method=='vhacd':
+            if max_parts>0: params.setdefault('maxConvexHulls', max_parts)
+            if max_part_vertices>0: params.setdefault('maxNumVerticesPerCH', max_part_vertices)
+            parts = [(p.vertices, p.faces) for p in self.tmesh.convex_decomposition(**params)]
+        else:
+            raise ValueError(f'unknown decomposition method "{method}" (use "coacd" or "vhacd")')
 
-            self.decomp_vertices = np.concatenate([self.decomp_vertices, part.vertices]) 
-            self.decomp_faces = np.concatenate([self.decomp_faces, part.faces + vert_len])  
-            self.decomp_parts.append(len(part.vertices)+self.decomp_parts[i])
+        if len(parts)==0:
+            raise RuntimeError(f'{method} returned no convex parts [{self.filebase}]')
 
-            vert_len+=len(part.vertices)
-        
-        self.decomp_parts = np.asarray(self.decomp_parts)
+        starts = np.cumsum([0] + [len(V) for V, _ in parts])
+        self.decomp_vertices = np.concatenate([np.asarray(V) for V, _ in parts])
+        self.decomp_faces = np.concatenate([np.asarray(T) + s for (_, T), s in zip(parts, starts)])
+        self.decomp_parts = starts[:-1]
         self.decomp_colors = [0,255,255]  # fixed blue for now
+
+    def getDecompositionParts(self):
+        """the decomposition as a list of (vertices, faces) per part, faces indexing the part's own vertices"""
+        ends = list(self.decomp_parts[1:]) + [len(self.decomp_vertices)]
+        parts = []
+        for s, e in zip(self.decomp_parts, ends):
+            faces = self.decomp_faces[(self.decomp_faces[:,0]>=s) & (self.decomp_faces[:,0]<e)]
+            parts.append((self.decomp_vertices[s:e], faces - s))
+        return parts
+
+    def export_decomp_stl(self, filebase=None):
+        """write each convex part as its own <filebase>_part<i>.stl, e.g. for MuJoCo, which needs one mesh file per geom;
+        returns the file names"""
+        if filebase is None:
+            filebase = self.filebase
+        files = []
+        for i, (V, T) in enumerate(self.getDecompositionParts()):
+            filename = f'{filebase}_part{i:03d}.stl'
+            trimesh.Trimesh(vertices=V, faces=T, process=False).export(filename)
+            files.append(filename)
+        print(f'  exported {len(files)} parts to {filebase}_part*.stl')
+        return files
 
     def createDecomposition_lowlevel(self):
         ### create decomposition
