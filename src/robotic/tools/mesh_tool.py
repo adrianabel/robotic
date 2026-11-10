@@ -253,7 +253,7 @@ class MeshTool():
         return decomposition_deviation(self.tmesh, [swept_points(V, r) for V, r in self.getDecompositionCores()],
                                        n_surface, n_part)
 
-    def sweepDecomposition(self, min_radius=.002):
+    def sweepDecomposition(self, min_radius=.002, min_thickness=0.):
         """give each convex part a radius r and shrink it to a core, so that core + r (rai's ssCvx shape) covers the mesh
         surface the part stands for, sticking out as little as possible. Sets decomp_cores and decomp_radii, which
         export_decomp_yml (and export_decomp_stl) write; the parts themselves, and so export_h5, stay unchanged.
@@ -267,8 +267,11 @@ class MeshTool():
               but at most half the way to the opposite side, so the core stays inside the part (thin V-HACD parts)
         Each core vertex lies at most s from its part vertex, so core + r contains the part grown by r - s >= inward:
         the surface stays covered. The core lies inside the part, so core + r sticks out at most r beyond the part;
-        on flat faces r - s, at corners less (cube: .42 r)."""
-        parts = [V for V, _ in self.getDecompositionParts()]
+        on flat faces r - s, at corners less (cube: .42 r).
+        min_thickness: drop parts flatter than this (mesh units), along an axis of the frame. CoACD can leave flat chips (mug:
+        two parts .01mm thick): they get a radius of about zero, which rai's collision queries handle badly, and they
+        cover nothing their neighbours don't. Check decompositionDeviation afterwards."""
+        parts = [V for V, _ in self.getDecompositionParts() if np.ptp(V, axis=0).min() >= min_thickness]
         inward, _ = decomposition_deviation(self.tmesh, parts)
         self.decomp_cores, radii = [], []
         for V, d in zip(parts, inward):
@@ -299,7 +302,8 @@ class MeshTool():
         visual = os.path.relpath(visual, os.path.dirname(os.path.abspath(filename)))
         with open(filename, 'w', encoding='utf-8') as fil:
             fil.write(f'## {len(self.decomp_cores)} convex parts (core + radius) of {os.path.basename(visual)}, written by MeshTool.export_decomp_yml\n')
-            fil.write(f'{name}: {{ mesh: <{visual}>, color: {list(color)}, contact: 0 }}\n')
+            # simulate: rai's PhysX ignores contact, it would make the opaque visual a collider and fill the object
+            fil.write(f'{name}: {{ mesh: <{visual}>, color: {list(color)}, contact: 0, simulate: false }}\n')
             for i, (V, r) in enumerate(self.getDecompositionCores()):
                 core = np.round(scale*np.asarray(V), 7).ravel().tolist()
                 fil.write(f'{name}_{i} ({name}): {{ shape: ssCvx, size: [{scale*r:.7g}], core: {core}, contact: 1 }}\n')
